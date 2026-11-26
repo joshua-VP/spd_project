@@ -18,11 +18,11 @@ env/
 .env.*
 !.env.example
 
-# YOLO model weights (large files — download separately)
-models/*.pt
+# YOLO model weights (included in repo)
+# models/*.pt
 
-# Stub cache files (regenerated at runtime)
-stubs/*.pkl
+# Stub cache files (included in repo)
+# stubs/*.pkl
 
 # Video files (too large for git)
 input_videos/*.mp4
