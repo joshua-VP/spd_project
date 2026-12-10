@@ -29,9 +29,44 @@
   Person A is not also drawing them in `trackers/tracker.py` so there are no duplicate
   overlays at integration time. *(annotations/annotator.py)*
 
+- [ ] **[heatmap/ball_heatmap.py — pitch coordinates]** The ball heat map uses
+  camera-compensated *pixels* in frame-0 reference space, drawn over a stitched
+  panorama. Once Person A's homography writes `"position_transformed"` (metres),
+  switch the heat map to that key and draw it on a pitch diagram.
+  *(heatmap/ball_heatmap.py module docstring)*
+
+- [ ] **[heatmap/pitch_minimap.py — hand calibration]** The mini pitch maps
+  reference pixels to metres with `PITCH_CALIBRATIONS`, pitch markings located by
+  hand on the panorama of `08fd33_4.mp4` only (mean error 0.9 m, max 2.6 m, fitted
+  on the halfway line and right penalty area; the left half is extrapolated).
+  Other videos get no mini pitch. Replace with Person A's homography
+  (`"position_transformed"`) and delete `PITCH_CALIBRATIONS`.
+  *(heatmap/pitch_minimap.py module docstring)*
+
+- [ ] **[heatmap/pitch_minimap.py — `possession_hud_offset`]** Stacks the mini pitch
+  above the possession HUD by copying the HUD's size (12% of frame height, 20 px
+  margin) from `Tracker.draw_team_ball_control`. If the HUD moves into
+  `annotations/`, read the size from there instead.
+  *(heatmap/pitch_minimap.py, `possession_hud_offset`)*
+
 ---
 
 ## Known Integration Items (not yet in source code)
+
+- [ ] **Camera movement drops slow pans (`minimum_distance = 5`).**
+  `CameraMovementEstimator` zeroes any frame-to-frame shift under 5 px. At 25 fps
+  that discards every pan slower than 125 px/s. On `08fd33_4.mp4` only 170 of 750
+  frames record movement; with the threshold at 0, 746 do, and the horizontal pan
+  range grows from ~570 px to ~1,100 px. `run_ball_heatmap.py` works around this
+  by re-running the estimator with `minimum_distance = 0` on its own instance.
+  Ask Person A to keep small shifts (or accumulate them) in his estimator.
+
+- [ ] **`position_adjusted` subtracts per-frame movement, not cumulative.**
+  `add_adjust_positions_to_tracks` does `position - camera_movement[frame_num]`,
+  but `camera_movement` holds per-frame shifts (his own `stabilize_player_ids`
+  takes `np.cumsum` of it). CONTRACT.md §3.1 and the method's docstring both say
+  "minus cumulative camera displacement". As written, `position_adjusted` is off by
+  the whole pan so far. This matters for speed/distance once they are built.
 
 - [x] **`main.py` must call `Annotator.draw_annotations` for all drawing.**
   At integration, replace `Tracker.draw_annotations` with `Annotator().draw_annotations`
