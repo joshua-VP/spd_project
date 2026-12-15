@@ -18,7 +18,12 @@ Usage (PowerShell, venv active):
        possession HUD — this is how it looks in the final product)
   python run_ball_heatmap.py --pitch-overlay   (also tint the pitch itself)
   python run_ball_heatmap.py --max-gap -1      (fill every ball gap)
-  python run_ball_heatmap.py --keep-airborne   (do not drop lofted-ball stretches)
+  python run_ball_heatmap.py --keep-airborne   (no airborne handling at all)
+  python run_ball_heatmap.py --no-touch-anchor (only drop airborne stretches)
+
+Ball in the air: between two player touches, a stretch that bows towards
+the far side is replaced by the straight ground path (heatmap/ground_path.py);
+anything left that still looks airborne is dropped (flag_airborne).
 
 Camera: a full per-frame homography (pan, tilt and zoom) is estimated with
 heatmap/camera_homography.py and cached as
@@ -37,6 +42,7 @@ import numpy as np
 from heatmap import (
     PitchCanvas,
     accumulate_counts,
+    apply_homography,
     ball_reference_points_h,
     build_panorama_h,
     calibration_for,
@@ -60,6 +66,12 @@ from heatmap import (
     zone_shares,
 )
 from heatmap.ball_heatmap import DEFAULT_MAX_GAP
+from heatmap.ground_path import (
+    find_touches,
+    player_feet_on_pitch,
+    touch_anchored_path,
+    upscreen_directions,
+)
 from utils import get_video_fps
 
 LABEL_FONT = cv2.FONT_HERSHEY_SIMPLEX
@@ -174,7 +186,9 @@ def main():
     parser.add_argument("--max-gap", type=int, default=DEFAULT_MAX_GAP,
                         help=f"longest ball gap in frames to fill (default {DEFAULT_MAX_GAP}; -1 fills all)")
     parser.add_argument("--keep-airborne", action="store_true",
-                        help="keep stretches where the ball looks airborne (dropped by default)")
+                        help="use raw positions even where the ball looks airborne")
+    parser.add_argument("--no-touch-anchor", action="store_true",
+                        help="drop airborne stretches instead of straightening them between touches")
     parser.add_argument("--base-video", default=None,
                         help="draw the mini pitch onto this video (e.g. main.py's annotated output) "
                              "instead of the raw input, stacked above the possession HUD")
@@ -232,10 +246,34 @@ def main():
               f"(add one to PITCH_CALIBRATIONS in heatmap/pitch_minimap.py).")
     else:
         points_m = to_pitch(points, homography)
+        corrected = np.zeros(len(points), bool)
+
+        if not args.keep_airborne and not args.no_touch_anchor:
+            # Touch-anchored ground path: between two touches, a ball that bows
+            # towards the far side was in the air; use the straight line instead.
+            det = np.array([detected_mask[f] for f in point_frames], bool)
+            ball_px = np.array([((ball[f][1]["bbox"][0] + ball[f][1]["bbox"][2]) / 2.0,
+                                 (ball[f][1]["bbox"][1] + ball[f][1]["bbox"][3]) / 2.0)
+                                for f in point_frames]).reshape(-1, 2)
+            feet = player_feet_on_pitch(tracks["players"], frame_to_ref, homography)
+            touches = find_touches(point_frames, points_m, det, feet, fps)
+            path = touch_anchored_path(
+                point_frames, points_m,
+                upscreen_directions(ball_px, point_frames, frame_to_ref, homography),
+                touches, fps,
+            )
+            point_frames, points_m, corrected = path["frames"], path["points"], path["corrected"]
+            points = apply_homography(points_m, np.linalg.inv(homography))
+            print(f"Found {len(touches)} touches; straightened {len(path['segments'])} "
+                  f"ball-in-the-air stretches ({int(corrected.sum())} frames)"
+                  + (f": {[(a, b) for a, b, _ in path['segments']]}" if path["segments"] else "") + ".")
+            for a, b, reason in path["skipped"]:
+                print(f"  left frames {a}-{b} alone ({reason}).")
+
         off = ~on_pitch(points_m)
-        interpolated = np.array([not detected_mask[f] for f in point_frames], bool)
+        interpolated = np.array([not detected_mask[f] for f in point_frames], bool) & ~corrected
         airborne = np.zeros(len(points), bool) if args.keep_airborne else \
-            flag_airborne(points_m, point_frames, interpolated, fps)
+            flag_airborne(points_m, point_frames, interpolated, fps) & ~corrected
         keep = ~off & ~airborne
         print(f"Dropped {int(off.sum())} off-pitch positions and "
               f"{int((airborne & ~off).sum())} more as ball-in-the-air"
@@ -305,7 +343,8 @@ def main():
                 if ball_m is not None:
                     running_m = pitch_counts([ball_m], grid=running_m)
                 dens = pitch_density(running_m) if running_m is not None else empty_density
-                mini = add_title_bar(render_minimap(pitch_img, canvas, dens, ball_m), "Ball heat map")
+                # heat only: no marker for the ball's current position
+                mini = add_title_bar(render_minimap(pitch_img, canvas, dens), "Ball heat map")
                 out = overlay_minimap(out, mini, bottom_offset=bottom_offset)
             writer.write(out)
     finally:
