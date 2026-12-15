@@ -36,12 +36,18 @@
   *(heatmap/ball_heatmap.py module docstring)*
 
 - [ ] **[heatmap/pitch_minimap.py — hand calibration]** The mini pitch maps
-  reference pixels to metres with `PITCH_CALIBRATIONS`, pitch markings located by
-  hand on the panorama of `08fd33_4.mp4` only (mean error 0.9 m, max 2.6 m, fitted
-  on the halfway line and right penalty area; the left half is extrapolated).
-  Other videos get no mini pitch. Replace with Person A's homography
-  (`"position_transformed"`) and delete `PITCH_CALIBRATIONS`.
-  *(heatmap/pitch_minimap.py module docstring)*
+  reference pixels to metres with `PITCH_CALIBRATIONS`: 13 pitch markings located
+  by hand on `08fd33_4.mp4` only (left penalty area, halfway line, right penalty and
+  goal areas; mean error 0.34 m, max 0.79 m). Other videos get no mini pitch.
+  Replace with Person A's homography (`"position_transformed"`) and delete
+  `PITCH_CALIBRATIONS`. *(heatmap/pitch_minimap.py module docstring)*
+
+- [ ] **[heatmap/camera_homography.py — full camera tracking]** The heat map
+  estimates its own per-frame camera homography (pan, tilt and zoom), because a
+  sideways-shift model put the ball up to ~8 m wrong after large pans (it mapped
+  the ball behind the left goal line). Camera motion is Person A's area: if his
+  estimator moves to a full homography, or a per-frame pitch homography lands,
+  use that and remove this module. *(heatmap/camera_homography.py module docstring)*
 
 - [ ] **[heatmap/pitch_minimap.py — `possession_hud_offset`]** Stacks the mini pitch
   above the possession HUD by copying the HUD's size (12% of frame height, 20 px
