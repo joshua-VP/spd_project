@@ -18,11 +18,11 @@ Usage (PowerShell, venv active):
        possession HUD — this is how it looks in the final product)
   python run_ball_heatmap.py --pitch-overlay   (also tint the pitch itself)
   python run_ball_heatmap.py --max-gap -1      (fill every ball gap)
+  python run_ball_heatmap.py --keep-airborne   (do not drop lofted-ball stretches)
 
-Camera movement: by default this re-runs Person A's CameraMovementEstimator
-with minimum_distance = 0 (see heatmap/ball_heatmap.py for why) and caches
-the result as stubs/<video>_camera_movement_fine_stub.pkl. Pass
---camera-stub to use a specific stub instead.
+Camera: a full per-frame homography (pan, tilt and zoom) is estimated with
+heatmap/camera_homography.py and cached as
+stubs/<video>_camera_homography_stub.pkl. The first run takes about a minute.
 
 The video is streamed frame by frame, so memory stays low even for long clips.
 """
@@ -32,27 +32,30 @@ import os
 import pickle
 
 import cv2
+import numpy as np
 
 from heatmap import (
     PitchCanvas,
     accumulate_counts,
-    ball_reference_points,
-    build_panorama,
+    ball_reference_points_h,
+    build_panorama_h,
     calibration_for,
     colourise,
-    cumulative_camera_offsets,
-    density_for_frame,
+    density_for_frame_h,
     draw_pitch,
     drop_long_gaps,
+    estimate_frame_homographies,
+    flag_airborne,
     on_pitch,
     overlay_minimap,
     pitch_counts,
     pitch_density,
     pitch_zone_shares,
     possession_hud_offset,
-    reference_canvas,
+    reference_canvas_h,
     render_minimap,
     smooth_and_normalise,
+    static_overlay_mask,
     to_pitch,
     zone_shares,
 )
@@ -82,8 +85,8 @@ class LazyFrames:
     """
     List-like view of a video that reads frames on demand.
 
-    Person A's CameraMovementEstimator indexes frames[0], frames[1], ... in
-    order, so this keeps one frame in memory instead of the whole video.
+    Sequential access (frames[0], frames[1], ...) keeps one frame in memory;
+    other access seeks, which is slower but fine for occasional samples.
     """
 
     def __init__(self, video_path, num_frames):
@@ -111,28 +114,29 @@ class LazyFrames:
         self._cap.release()
 
 
-def fine_camera_movement(video_path, num_frames, stub_path):
-    """
-    Camera movement that keeps small shifts, cached to stub_path.
-
-    Uses Person A's estimator unchanged except for this instance's
-    minimum_distance, so his own pipeline is not affected.
-    """
+def camera_homographies(video_path, num_frames, tracks, stub_path):
+    """Per-frame frame -> frame-0 homographies, cached to stub_path."""
     if os.path.exists(stub_path):
         with open(stub_path, "rb") as f:
-            return pickle.load(f)
+            stored = pickle.load(f)
+        if len(stored) == num_frames:
+            return [np.asarray(g, dtype=np.float64) for g in stored]
 
-    from camera_movement_estimator import CameraMovementEstimator
-
-    print("Computing fine camera movement (one-off, about a minute)...")
+    print("Tracking the camera (one-off, about a minute)...")
     frames = LazyFrames(video_path, num_frames)
     try:
-        estimator = CameraMovementEstimator(frames[0])
-        estimator.minimum_distance = 0
-        movement = estimator.get_camera_movement(frames, read_from_stub=False, stub_path=stub_path)
+        overlay = static_overlay_mask(frames, num_frames)
     finally:
         frames.release()
-    return movement
+    frames = LazyFrames(video_path, num_frames)
+    try:
+        homographies = estimate_frame_homographies(frames, num_frames, tracks, overlay)
+    finally:
+        frames.release()
+    os.makedirs(os.path.dirname(stub_path) or ".", exist_ok=True)
+    with open(stub_path, "wb") as f:
+        pickle.dump([g.tolist() for g in homographies], f, protocol=4)
+    return homographies
 
 
 def interpolate_ball(ball_tracks):
@@ -167,10 +171,10 @@ def main():
     parser = argparse.ArgumentParser(description="Ball heat map")
     parser.add_argument("--input", default="input_videos/08fd33_4.mp4")
     parser.add_argument("--tracks-stub", default=None, help="default: stubs/<video>_tracks_stub.pkl")
-    parser.add_argument("--camera-stub", default=None,
-                        help="default: stubs/<video>_camera_movement_fine_stub.pkl (computed if missing)")
     parser.add_argument("--max-gap", type=int, default=DEFAULT_MAX_GAP,
                         help=f"longest ball gap in frames to fill (default {DEFAULT_MAX_GAP}; -1 fills all)")
+    parser.add_argument("--keep-airborne", action="store_true",
+                        help="keep stretches where the ball looks airborne (dropped by default)")
     parser.add_argument("--base-video", default=None,
                         help="draw the mini pitch onto this video (e.g. main.py's annotated output) "
                              "instead of the raw input, stacked above the possession HUD")
@@ -196,63 +200,70 @@ def main():
     raw_ball = tracks["ball"]
     num_frames = len(raw_ball)
 
-    if args.camera_stub:
-        with open(args.camera_stub, "rb") as f:
-            camera_movement = pickle.load(f)
-    else:
-        camera_movement = fine_camera_movement(
-            args.input, num_frames, f"stubs/{name}_camera_movement_fine_stub.pkl"
-        )
+    frame_to_ref = camera_homographies(
+        args.input, num_frames, tracks, f"stubs/{name}_camera_homography_stub.pkl"
+    )
 
     cap = cv2.VideoCapture(args.input)
     frame_size = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
     cap.release()
     fps = get_video_fps(args.input)
 
-    detected = sum(1 for d in raw_ball if 1 in d)
+    detected_mask = [1 in d for d in raw_ball]
+    detected = sum(detected_mask)
     ball = drop_long_gaps(raw_ball, interpolate_ball(raw_ball), max_gap)
     used = sum(1 for d in ball if 1 in d)
 
-    points, point_frames = ball_reference_points(ball, camera_movement)
-    origin, canvas_size = reference_canvas(frame_size, camera_movement)
-    density = smooth_and_normalise(accumulate_counts(points, origin, canvas_size))
+    points, point_frames = ball_reference_points_h(ball, frame_to_ref)
+    origin, canvas_size = reference_canvas_h(frame_size, frame_to_ref)
 
     gap_text = "all gaps filled" if max_gap is None else f"gaps up to {max_gap} frames filled"
     print(f"Video: {args.input}  ({num_frames} frames @ {fps:.2f} fps, {frame_size[0]}x{frame_size[1]})")
     print(f"Ball detected in {detected}/{num_frames} frames ({pct(detected / max(1, num_frames))}).")
-    print(f"Frames used: {used}/{num_frames} ({detected} detected + {used - detected} interpolated; {gap_text}).")
+    print(f"Frames with a ball position: {used}/{num_frames} "
+          f"({detected} detected + {used - detected} interpolated; {gap_text}).")
 
-    # --- pitch (mini map) ----------------------------------------------------
-    homography = calibration_for(name)
+    # --- pitch mapping, off-pitch and airborne filtering ----------------------
+    homography = calibration_for(name, frame_to_ref)
+    keep = np.ones(len(points), bool)
     points_m = None
     if homography is None:
         print(f"No pitch calibration for '{name}': skipping the mini pitch "
               f"(add one to PITCH_CALIBRATIONS in heatmap/pitch_minimap.py).")
-        shares = zone_shares(points, origin, canvas_size)
-        print(f"Ball time by third of the covered area: left {pct(shares['left'])} | "
-              f"centre {pct(shares['centre'])} | right {pct(shares['right'])}")
     else:
         points_m = to_pitch(points, homography)
-        keep = on_pitch(points_m)
-        print(f"Points on the pitch: {int(keep.sum())}/{len(points_m)} "
-              f"({len(points_m) - int(keep.sum())} off the pitch, e.g. false detections in the crowd, dropped)")
+        off = ~on_pitch(points_m)
+        interpolated = np.array([not detected_mask[f] for f in point_frames], bool)
+        airborne = np.zeros(len(points), bool) if args.keep_airborne else \
+            flag_airborne(points_m, point_frames, interpolated, fps)
+        keep = ~off & ~airborne
+        print(f"Dropped {int(off.sum())} off-pitch positions and "
+              f"{int((airborne & ~off).sum())} more as ball-in-the-air"
+              f"{' (disabled)' if args.keep_airborne else ''}; {int(keep.sum())} used.")
+
+    density = smooth_and_normalise(accumulate_counts(points[keep], origin, canvas_size))
+
+    if points_m is not None:
         shares = pitch_zone_shares(points_m[keep])
         t, ch = shares["thirds"], shares["channels"]
         print(f"Ball time by pitch third (as seen on screen): left {pct(t['left'])} | "
               f"middle {pct(t['middle'])} | right {pct(t['right'])}")
         print(f"Ball time by channel: far side {pct(ch['far'])} | centre {pct(ch['centre'])} | "
               f"near side {pct(ch['near'])}")
-
         big = PitchCanvas(MINIMAP_STILL_WIDTH, padding=20)
-        still_map = render_minimap(draw_pitch(big), big, pitch_density(pitch_counts(points_m)))
+        still_map = render_minimap(draw_pitch(big), big, pitch_density(pitch_counts(points_m[keep])))
         cv2.imwrite(out_minimap, add_title_bar(still_map, f"Ball heat map  ({num_frames / fps:.0f}s)"))
         print(f"Saved mini pitch image: {out_minimap}")
+    else:
+        shares = zone_shares(points, origin, canvas_size)
+        print(f"Ball time by third of the covered area: left {pct(shares['left'])} | "
+              f"centre {pct(shares['centre'])} | right {pct(shares['right'])}")
 
     # --- panorama still ------------------------------------------------------
     os.makedirs(os.path.dirname(out_image) or ".", exist_ok=True)
-    panorama = build_panorama(iter_frames(args.input), camera_movement, origin, canvas_size)
+    panorama = build_panorama_h(iter_frames(args.input), frame_to_ref, origin, canvas_size)
     still = colourise(panorama, density)
-    draw_label(still, f"Ball heat map  ({num_frames / fps:.0f}s, {used} of {num_frames} frames)",
+    draw_label(still, f"Ball heat map  ({num_frames / fps:.0f}s, {int(keep.sum())} of {num_frames} frames)",
                (20, canvas_size[1] - 25))
     cv2.imwrite(out_image, still)
     print(f"Saved panorama image: {out_image}")
@@ -261,11 +272,12 @@ def main():
         return
 
     # --- video ---------------------------------------------------------------
-    offsets = cumulative_camera_offsets(camera_movement)
-    point_at = dict(zip(point_frames.tolist(), points.tolist()))
-    pitch_at = dict(zip(point_frames.tolist(), points_m.tolist())) if points_m is not None else {}
+    kept_frames = point_frames[keep].tolist()
+    point_at = dict(zip(kept_frames, points[keep].tolist()))
+    pitch_at = dict(zip(kept_frames, points_m[keep].tolist())) if points_m is not None else {}
     canvas = PitchCanvas()
     pitch_img = draw_pitch(canvas)
+    empty_density = pitch_density(pitch_counts([]))
     bottom_offset = possession_hud_offset(frame_size[1]) if args.base_video else 0
     source = args.base_video or args.input
 
@@ -283,23 +295,18 @@ def main():
             out = frame
             if frame_num in point_at:
                 running_px = accumulate_counts([point_at[frame_num]], origin, canvas_size, grid=running_px)
-            if args.pitch_overlay and running_px is not None:
-                out = colourise(out, density_for_frame(
-                    smooth_and_normalise(running_px), frame_num, camera_movement, origin,
-                    frame_size, offsets=offsets))
+            tint = args.pitch_overlay or homography is None
+            if tint and running_px is not None:
+                out = colourise(out, density_for_frame_h(
+                    smooth_and_normalise(running_px), frame_num, frame_to_ref, origin, frame_size))
 
             if homography is not None:
                 ball_m = pitch_at.get(frame_num)
                 if ball_m is not None:
                     running_m = pitch_counts([ball_m], grid=running_m)
-                dens = pitch_density(running_m) if running_m is not None else pitch_density(pitch_counts([]))
+                dens = pitch_density(running_m) if running_m is not None else empty_density
                 mini = add_title_bar(render_minimap(pitch_img, canvas, dens, ball_m), "Ball heat map")
                 out = overlay_minimap(out, mini, bottom_offset=bottom_offset)
-            elif not args.pitch_overlay and running_px is not None:
-                # no calibration: fall back to tinting the pitch so the video still shows something
-                out = colourise(out, density_for_frame(
-                    smooth_and_normalise(running_px), frame_num, camera_movement, origin,
-                    frame_size, offsets=offsets))
             writer.write(out)
     finally:
         writer.release()

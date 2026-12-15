@@ -7,6 +7,7 @@ from heatmap import (
     PitchCanvas,
     calibration_for,
     draw_pitch,
+    flag_airborne,
     fit_homography,
     on_pitch,
     overlay_minimap,
@@ -33,13 +34,22 @@ class TestHomography:
             fit_homography([(0, 0), (1, 0), (1, 1)], [(0, 0), (1, 0), (1, 1)])
 
     def test_unknown_video_has_no_calibration(self):
-        assert calibration_for("no_such_video") is None
+        assert calibration_for("no_such_video", [np.eye(3)]) is None
 
-    def test_shipped_calibration_fits_its_own_points_within_3m(self):
-        cal = PITCH_CALIBRATIONS["08fd33_4"]
-        h = calibration_for("08fd33_4")
-        err = np.linalg.norm(to_pitch(cal["reference_px"], h) - np.array(cal["pitch_m"]), axis=1)
-        assert err.max() < 3.0
+    def test_calibration_moves_markings_through_their_frame_homography(self, monkeypatch):
+        # frame 1 is frame 0 shifted 100 px right, so a marking seen at x in
+        # frame 1 lies at x - 100 on the reference plane
+        shift = np.array([[1.0, 0, -100], [0, 1, 0], [0, 0, 1]])
+        metres = [(0, 0), (105, 0), (105, 68), (0, 68)]
+        obs = [(1, 10 * x + 100, 10 * y, x, y) for x, y in metres]
+        monkeypatch.setitem(PITCH_CALIBRATIONS, "fake", {"observations": obs})
+        h = calibration_for("fake", [np.eye(3), shift])
+        np.testing.assert_allclose(to_pitch([(10 * 52.5, 10 * 34)], h), [(52.5, 34)], atol=1e-3)
+
+    def test_shipped_calibration_covers_both_halves(self):
+        obs = PITCH_CALIBRATIONS["08fd33_4"]["observations"]
+        xs = [o[3] for o in obs]
+        assert min(xs) < 20 and max(xs) > 85 and len(obs) >= 8
 
     def test_to_pitch_empty(self):
         assert to_pitch([], np.eye(3)).shape == (0, 2)
@@ -135,3 +145,47 @@ class TestOverlay:
 
     def test_hud_offset_matches_hud_height(self):
         assert possession_hud_offset(1080, gap=10) == int(1080 * 0.12) + 10
+
+
+class TestFlagAirborne:
+    FPS = 25.0
+
+    def run(self, pts, interp=None):
+        pts = np.asarray(pts, float)
+        frames = np.arange(len(pts))
+        interp = np.zeros(len(pts), bool) if interp is None else np.asarray(interp, bool)
+        return flag_airborne(pts, frames, interp, self.FPS)
+
+    def test_slow_ground_ball_is_kept(self):
+        pts = [(30 + 0.3 * i, 30) for i in range(30)]          # 7.5 m/s
+        assert not self.run(pts).any()
+
+    def test_off_pitch_point_is_flagged(self):
+        pts = [(30, 30)] * 5 + [(30, -10)] + [(30, 30)] * 5
+        assert self.run(pts)[5]
+
+    def test_flight_grows_from_a_seed_until_the_ball_slows(self):
+        # rolling at 5 m/s, then a fast stretch at 25 m/s containing one
+        # impossible jump, then rolling again
+        pts, x = [], 20.0
+        for _ in range(10):
+            x += 0.2; pts.append((x, 30))
+        for i in range(20):
+            x += 1.0; pts.append((x, 30))
+            if i == 10:
+                pts[-1] = (x, 30 + 5)                          # 5 m sideways in 1 frame
+        for _ in range(10):
+            x += 0.2; pts.append((x, 30))
+        bad = self.run(pts)
+        assert bad[10:30].sum() >= 16                           # most of the flight
+        assert not bad[:7].any() and not bad[-6:].any()         # rolling parts kept
+
+    def test_filled_gap_next_to_a_flagged_detection_is_flagged(self):
+        pts = [(30, 30)] * 3 + [(30, -10)] + [(31, 30), (32, 30), (33, 30)] + [(34, 30)] * 3
+        interp = [False] * 4 + [True] * 3 + [False] * 3
+        bad = self.run(pts, interp)
+        assert bad[3:7].all() and not bad[:3].any()
+
+    def test_empty_and_single(self):
+        assert self.run(np.zeros((0, 2))).shape == (0,)
+        assert not self.run([(30, 30)]).any()

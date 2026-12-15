@@ -10,9 +10,16 @@ Positions on the mini pitch are in metres: x along the length (0 = left goal
 line as seen on screen, 105 = right goal line), y across the width
 (0 = far touchline, 68 = near touchline).
 
-Ball positions arrive in camera-compensated reference pixels (see
-ball_heatmap.py). They are mapped to metres with a homography fitted to pitch
-markings that were located by hand on the stitched panorama of each video.
+Ball positions arrive in frame-0 reference pixels (see camera_homography.py
+and ball_heatmap.py). They are mapped to metres with a homography fitted to
+pitch markings located by hand. Each marking is stored as a pixel position in
+one particular frame, and moved to the reference plane with that frame's
+camera homography, so the calibration does not depend on how the reference
+canvas happens to be laid out.
+
+The ground-plane mapping assumes the ball is on the grass. A ball in the air
+appears higher on screen and maps too far away, often past the far touchline;
+flag_airborne() removes those stretches before they reach the heat map.
 
 TODO(A-PUSH): replace the hand calibration with Person A's homography. Once
 "position_transformed" exists in the tracks, feed those metres straight into
@@ -56,23 +63,37 @@ BOX_ALPHA = 0.92                  # opacity of the mini map over the video
 BOX_MARGIN = 20                   # px from the frame edge (matches the HUD)
 OUTSIDE_MARGIN_M = 2.0            # keep points this far outside the lines
 
-# Hand-located pitch markings per video: reference-space pixels -> metres.
+# Airborne-ball rule (see flag_airborne)
+AIRBORNE_JUMP_SPEED = 45.0        # m/s: faster apparent motion is not a ball on the grass
+AIRBORNE_SETTLE_SPEED = 15.0      # m/s: grow a flagged stretch while motion stays above this
+                                  # (at the top of a long ball the apparent speed dips to ~20)
+AIRBORNE_MAX_STEP_S = 1.0         # s: points further apart in time are not compared
+AIRBORNE_SMOOTH_POINTS = 5        # moving average over this many points before measuring speed
+
+# Hand-located pitch markings per video, as (frame, x_px, y_px, x_m, y_m).
+# Measured on the homography panorama of 08fd33_4: fit error mean 0.34 m,
+# max 0.79 m. Fitted without the left-side points, it still predicts them
+# within 2.7 m, which checks the camera tracking across the whole pan.
 # TODO(A-PUSH): remove once Person A's homography provides "position_transformed".
 PITCH_CALIBRATIONS = {
     "08fd33_4": {
-        "reference_px": [
-            (1255, 330), (1328, 858),   # halfway line at far / near touchline
-            (1272, 430), (1284, 542),   # halfway line at centre-circle edges
-            (2010, 357), (2480, 590),   # right penalty area, far / near corner
-            (2870, 528),                # right penalty area near edge at goal line
-            (2570, 490),                # right goal area, near front corner
-        ],
-        "pitch_m": [
-            (52.5, 0.0), (52.5, 68.0),
-            (52.5, 24.85), (52.5, 43.15),
-            (88.5, 13.84), (88.5, 54.16),
-            (105.0, 54.16),
-            (99.5, 43.16),
+        "observations": [
+            # left penalty area, seen in frame 200
+            (200, 439.6, 354.4, 16.5, 13.84),    # far corner
+            (200, 336.9, 413.5, 16.5, 26.69),    # penalty arc meets the box line
+            (200, 174.2, 503.6, 16.5, 41.31),    # penalty arc meets the box line
+            (200, 120.9, 450.9, 11.0, 34.0),     # penalty spot
+            # halfway line, seen in frame 749
+            (749, 588.7, 325.5, 52.5, 0.0),      # at far touchline
+            (749, 660.0, 850.7, 52.5, 68.0),     # at near touchline
+            (749, 602.3, 423.4, 52.5, 24.85),    # centre circle, far edge
+            (749, 617.9, 539.3, 52.5, 43.15),    # centre circle, near edge
+            (749, 610.5, 479.2, 52.5, 34.0),     # centre spot
+            # right penalty and goal areas, seen in frame 749
+            (749, 1339.3, 349.8, 88.5, 13.84),   # penalty area far corner
+            (749, 1809.5, 582.2, 88.5, 54.16),   # penalty area near corner
+            (749, 1658.9, 385.1, 99.5, 24.84),   # goal area far corner
+            (749, 1911.8, 483.5, 99.5, 43.16),   # goal area near corner
         ],
     },
 }
@@ -102,12 +123,137 @@ def fit_homography(reference_px, pitch_m):
     return h
 
 
-def calibration_for(video_name):
-    """Homography for a known video name, or None if it has no calibration."""
+def calibration_for(video_name, frame_to_ref):
+    """
+    Reference-pixels -> metres homography for a known video, or None.
+
+    Args:
+        video_name (str): file name without extension, e.g. "08fd33_4".
+        frame_to_ref (list[np.ndarray]): per-frame homographies from
+            camera_homography.estimate_frame_homographies(), used to move
+            each marking from its frame onto the reference plane.
+    """
     cal = PITCH_CALIBRATIONS.get(video_name)
     if cal is None:
         return None
-    return fit_homography(cal["reference_px"], cal["pitch_m"])
+    ref_px, pitch_m = [], []
+    for frame, x, y, xm, ym in cal["observations"]:
+        if frame >= len(frame_to_ref):
+            continue
+        p = cv2.perspectiveTransform(np.float64([[[x, y]]]), np.asarray(frame_to_ref[frame], np.float64))
+        ref_px.append(p[0, 0])
+        pitch_m.append((xm, ym))
+    if len(ref_px) < 4:
+        return None
+    return fit_homography(ref_px, pitch_m)
+
+
+def _smooth_runs(p, frames, window):
+    """Centred moving average of positions, only within runs of consecutive frames."""
+    if window <= 1 or len(p) == 0:
+        return p.copy()
+    out = p.copy()
+    half = window // 2
+    breaks = np.flatnonzero(np.diff(frames) != 1) + 1
+    for run in np.split(np.arange(len(p)), breaks):
+        for k, i in enumerate(run):
+            lo, hi = max(0, k - half), min(len(run), k + half + 1)
+            out[i] = p[run[lo:hi]].mean(axis=0)
+    return out
+
+
+def flag_airborne(points_m, frames, interpolated, fps,
+                  jump_speed=AIRBORNE_JUMP_SPEED, settle_speed=AIRBORNE_SETTLE_SPEED,
+                  max_step_s=AIRBORNE_MAX_STEP_S, margin=OUTSIDE_MARGIN_M,
+                  smooth_points=AIRBORNE_SMOOTH_POINTS):
+    """
+    Flag ball positions that are probably in the air (or are false detections).
+
+    The pitch mapping assumes the ball is on the grass, so a lofted ball shows
+    up as a fast run out towards (and past) the far touchline and back. Rules:
+
+    1. Points off the pitch are flagged. Speeds are then measured only
+       between on-pitch points, so one wild point cannot make its
+       neighbours look fast.
+    2. Seeds: both ends of any step faster than `jump_speed` (no ball on the
+       grass moves that fast), and the on-pitch point next to an off-pitch
+       stretch if the ball is moving faster than `settle_speed` there.
+    3. Grow each seed backwards and forwards while the (smoothed) apparent
+       speed stays above `settle_speed` (the climb and fall of the ball).
+    4. Interpolated positions are straight lines between two detections, so
+       if a point at either end is flagged, the whole filled gap is too.
+
+    Args:
+        points_m (np.ndarray): (n, 2) pitch positions in metres, in frame order.
+        frames (np.ndarray): (n,) frame index of each point.
+        interpolated (np.ndarray): (n,) bool, True where the point was filled in.
+        fps (float): video frame rate.
+
+    Returns:
+        np.ndarray: (n,) bool, True = drop from the heat map.
+    """
+    p = np.asarray(points_m, dtype=float).reshape(-1, 2)
+    fr = np.asarray(frames, dtype=int)
+    interp = np.asarray(interpolated, dtype=bool)
+    n = len(p)
+    off = ~on_pitch(p, margin) if n else np.zeros(0, bool)
+    grown = off.copy()
+
+    # --- work on the on-pitch points only ---
+    valid = np.flatnonzero(~off)
+    m = len(valid)
+    if m >= 2:
+        q, fq = p[valid], fr[valid]
+        dt = np.diff(fq) / float(fps)
+        ok = (dt > 0) & (dt <= max_step_s)
+
+        def speeds(pts):
+            s = np.zeros(m)
+            step = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+            s[1:][ok] = step[ok] / dt[ok]
+            return s
+
+        raw_speed = speeds(q)                                   # finds sudden jumps
+        speed = speeds(_smooth_runs(q, fq, smooth_points))      # jitter removed, for growth
+
+        seed = np.zeros(m, bool)
+        fast = raw_speed > jump_speed
+        seed |= fast
+        seed[:-1] |= fast[1:]
+        # on-pitch neighbours of an off-pitch stretch, if moving fast towards/away from it
+        for k in range(m):
+            i = valid[k]
+            if i + 1 < n and off[i + 1] and speed[k] > settle_speed:
+                seed[k] = True
+            if i > 0 and off[i - 1] and k + 1 < m and speed[k + 1] > settle_speed:
+                seed[k] = True
+
+        flag = seed.copy()
+        for k in np.flatnonzero(seed):
+            j = k
+            while j > 0 and speed[j] > settle_speed and not flag[j - 1]:
+                flag[j - 1] = True
+                j -= 1
+            j = k
+            while j + 1 < m and speed[j + 1] > settle_speed and not flag[j + 1]:
+                flag[j + 1] = True
+                j += 1
+        grown[valid[flag]] = True
+
+    # --- filled gaps inherit from the points at their ends ---
+    i = 0
+    while i < n:
+        if not interp[i]:
+            i += 1
+            continue
+        start = i
+        while i < n and interp[i]:
+            i += 1
+        left = start - 1 if start > 0 else None
+        right = i if i < n else None
+        if (left is not None and grown[left]) or (right is not None and grown[right]):
+            grown[start:i] = True
+    return grown
 
 
 def to_pitch(points, homography):

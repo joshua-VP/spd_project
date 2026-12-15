@@ -1,21 +1,32 @@
 from .ball_heatmap import (
     cumulative_camera_offsets,
     ball_reference_points,
+    ball_reference_points_h,
     drop_long_gaps,
     reference_canvas,
+    reference_canvas_h,
     grid_shape,
     accumulate_counts,
     smooth_and_normalise,
     zone_shares,
     colourise,
     build_panorama,
+    build_panorama_h,
     density_for_frame,
+    density_for_frame_h,
+)
+from .camera_homography import (
+    apply_homography,
+    estimate_frame_homographies,
+    static_overlay_mask,
+    translation_homographies,
 )
 from .pitch_minimap import (
     PitchCanvas,
     calibration_for,
     draw_pitch,
     fit_homography,
+    flag_airborne,
     on_pitch,
     overlay_minimap,
     pitch_counts,

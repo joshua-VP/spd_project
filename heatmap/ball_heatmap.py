@@ -319,3 +319,107 @@ def density_for_frame(density_grid, frame_num, camera_movement, origin, frame_si
     m = np.float32([[1.0 / scale, 0, x_shift], [0, 1.0 / scale, y_shift]])
     return cv2.warpAffine(density_grid.astype(np.float32), m, (int(width), int(height)),
                           flags=cv2.INTER_LINEAR, borderValue=0)
+
+
+# ---------------------------------------------------------------------------
+# Full camera model: one 3x3 homography per frame (frame px -> frame-0 px)
+# ---------------------------------------------------------------------------
+# These replace the sideways-shift functions above when a per-frame
+# homography is available (see heatmap/camera_homography.py). A pure shift
+# is a special case, so translation_homographies(camera_movement) passed to
+# these gives the same result as the functions above.
+
+MAX_CANVAS_PX = 8000           # guard against a runaway homography
+
+
+def _translate(dx, dy):
+    m = np.eye(3)
+    m[0, 2], m[1, 2] = dx, dy
+    return m
+
+
+def ball_reference_points_h(ball_tracks, frame_to_ref):
+    """
+    Ball centre per frame, mapped into frame-0 reference space by homography.
+
+    Same contract as ball_reference_points(), but frame_to_ref is a list of
+    3x3 matrices (one per frame) instead of per-frame shifts.
+    """
+    if len(ball_tracks) != len(frame_to_ref):
+        raise ValueError(
+            f"ball_tracks has {len(ball_tracks)} frames but frame_to_ref has {len(frame_to_ref)}"
+        )
+    points, frames = [], []
+    for frame_num, frame_dict in enumerate(ball_tracks):
+        info = (frame_dict or {}).get(BALL_TRACK_ID)
+        bbox = info.get("bbox") if info else None
+        if bbox is None or len(bbox) != 4:
+            continue
+        x1, y1, x2, y2 = (float(v) for v in bbox)
+        if any(math.isnan(v) for v in (x1, y1, x2, y2)):
+            continue
+        p = np.array([[[(x1 + x2) / 2.0, (y1 + y2) / 2.0]]], np.float64)
+        q = cv2.perspectiveTransform(p, np.asarray(frame_to_ref[frame_num], np.float64))[0, 0]
+        points.append((float(q[0]), float(q[1])))
+        frames.append(frame_num)
+    return np.asarray(points, dtype=float).reshape(-1, 2), np.asarray(frames, dtype=int)
+
+
+def reference_canvas_h(frame_size, frame_to_ref, max_px=MAX_CANVAS_PX):
+    """
+    Origin and size of a canvas covering every frame's footprint in reference space.
+
+    Raises ValueError if the footprint is implausibly large (a broken homography).
+    """
+    width, height = frame_size
+    if len(frame_to_ref) == 0:
+        return (0, 0), (int(width), int(height))
+    corners = np.float64([[[0, 0]], [[width, 0]], [[width, height]], [[0, height]]])
+    pts = np.concatenate([
+        cv2.perspectiveTransform(corners, np.asarray(g, np.float64)).reshape(-1, 2)
+        for g in frame_to_ref
+    ])
+    x_min, y_min = math.floor(pts[:, 0].min()), math.floor(pts[:, 1].min())
+    x_max, y_max = math.ceil(pts[:, 0].max()), math.ceil(pts[:, 1].max())
+    size = (x_max - x_min, y_max - y_min)
+    if max(size) > max_px:
+        raise ValueError(f"reference canvas {size} exceeds {max_px} px; camera tracking likely failed")
+    return (x_min, y_min), size
+
+
+def build_panorama_h(frames, frame_to_ref, origin, canvas_size, step=PANORAMA_FRAME_STEP):
+    """
+    Stitch frames into one background image by warping each with its homography.
+
+    Later frames are drawn over earlier ones. Areas never seen stay black.
+    """
+    cw, ch = canvas_size
+    canvas = np.zeros((ch, cw, 3), np.uint8)
+    shift = _translate(-origin[0], -origin[1])
+    last = len(frame_to_ref) - 1
+    for frame_num, frame in enumerate(frames):
+        if frame_num > last:
+            break
+        if frame_num % step and frame_num != last:
+            continue
+        m = shift @ np.asarray(frame_to_ref[frame_num], np.float64)
+        warped = cv2.warpPerspective(frame, m, (cw, ch), flags=cv2.INTER_LINEAR)
+        cover = cv2.warpPerspective(np.full(frame.shape[:2], 255, np.uint8), m, (cw, ch),
+                                    flags=cv2.INTER_NEAREST)
+        canvas[cover > 0] = warped[cover > 0]
+    return canvas
+
+
+def density_for_frame_h(density_grid, frame_num, frame_to_ref, origin, frame_size,
+                        scale=HEATMAP_SCALE):
+    """
+    Warp a reference-space density grid into frame `frame_num`'s pixels.
+
+    Grid cell (gx, gy) sits at reference (gx/scale + ox, gy/scale + oy);
+    the inverse of frame_to_ref[frame_num] takes reference to frame pixels.
+    """
+    width, height = frame_size
+    grid_to_ref = np.array([[1.0 / scale, 0, origin[0]], [0, 1.0 / scale, origin[1]], [0, 0, 1]])
+    m = np.linalg.inv(np.asarray(frame_to_ref[frame_num], np.float64)) @ grid_to_ref
+    return cv2.warpPerspective(density_grid.astype(np.float32), m, (int(width), int(height)),
+                               flags=cv2.INTER_LINEAR, borderValue=0)
